@@ -1,3 +1,4 @@
+import BrowserDownloadIsFailed from '#domain/events/BrowserDownloadFailed'
 import TweetApiFailed from '#domain/events/TweetApiFailed'
 import TweetParsingFailed from '#domain/events/TweetParsingFailed'
 import {
@@ -21,9 +22,10 @@ import { MockFilenameSettingRepository } from '#mocks/repositories/filenameSetti
 import { MockDownloadMediaFile } from '#mocks/useCases/downloadMediaFile'
 import { MockFetchTweetSolution } from '#mocks/useCases/fetchTweetSolution'
 import { toErrorResult, toSuccessResult } from '#utils/result'
+import { generateDownloadConfig } from '#utils/test/downloadConfig'
 import { generateDownloadSettings } from '#utils/test/downloadSettings'
 import { generateTweet } from '#utils/test/tweet'
-import { DownloadTweetMedia } from './downloadTweetMedia'
+import { DownloadResult, DownloadTweetMedia } from './downloadTweetMedia'
 import type { DownloaderBuilderMap } from './downloadTweetMedia'
 
 describe('DownloadTweetMedia', () => {
@@ -114,7 +116,7 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(true)
+      expect(result).toEqual<DownloadResult>({ success: true })
       expect(mockhistorySave).toHaveBeenCalled()
       expect(mockPublishAll).toHaveBeenCalled()
       expect(browserDownloaderBuilder).toHaveBeenCalled()
@@ -149,9 +151,46 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(true)
+      expect(result).toEqual<DownloadResult>({ success: true })
       expect(mockAria2DownloadBuilder).toHaveBeenCalled()
     })
+
+    it.each<[Error | string, string]>([
+      [new Error('Permission denied'), 'Permission denied'],
+      ['disk full', 'disk full'],
+    ])(
+      'should surface the browser download failure reason (%p)',
+      async (reason, expectedError) => {
+        // Arrange
+        jest.spyOn(mockDownloadHistoryRepo, 'save').mockResolvedValueOnce()
+        jest
+          .spyOn(mockNativeFetchTweetSolution, 'process')
+          .mockResolvedValueOnce(toSuccessResult(mockTweet))
+        mockDownloadMediaFile.isOk = false
+        mockDownloadMediaFile.events = [
+          new BrowserDownloadIsFailed({
+            reason,
+            tweetInfo: mockTweetInfo,
+            config: generateDownloadConfig(),
+          }),
+        ]
+
+        // Act
+        const result = await downloadTweetMedia.process({
+          tweetInfo: mockTweetInfo,
+          xTransactionIdProvider: mockXTransactionIdProvider,
+        })
+
+        mockDownloadMediaFile.isOk = true
+        mockDownloadMediaFile.events = []
+
+        // Assert
+        expect(result).toEqual<DownloadResult>({
+          success: false,
+          error: expectedError,
+        })
+      }
+    )
 
     it('should handle tweet not found error', async () => {
       // Arrange
@@ -169,7 +208,10 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(false)
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(
+        'Tweet not found: The tweet might be deleted or private.'
+      )
       expect(mockPublish).toHaveBeenCalledWith(expect.any(TweetApiFailed))
     })
 
@@ -189,7 +231,10 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(false)
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(
+        'Unauthorized: Please check your login session.'
+      )
       expect(mockPublish).toHaveBeenCalledWith(expect.any(TweetApiFailed))
     })
 
@@ -209,7 +254,10 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(false)
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(
+        'Rate limit exceeded: Please wait before trying again.'
+      )
       expect(mockPublish).toHaveBeenCalledWith(expect.any(TweetApiFailed))
     })
 
@@ -229,7 +277,10 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(false)
+      expect(result.success).toBe(false)
+      expect(result.error).toBe(
+        'Failed to parse tweet data. Please report this bug.'
+      )
       expect(mockPublish).toHaveBeenCalledWith(expect.any(TweetParsingFailed))
     })
 
@@ -253,7 +304,7 @@ describe('DownloadTweetMedia', () => {
       })
 
       // Assert
-      expect(result).toBe(true) // Should still succeed even if history save fails
+      expect(result.success).toBe(true) // Should still succeed even if history save fails
     })
 
     it('should use tweet cache from cache repository', async () => {
@@ -281,7 +332,7 @@ describe('DownloadTweetMedia', () => {
         xTransactionIdProvider: mockXTransactionIdProvider,
       })
 
-      expect(result).toBeTrue()
+      expect(result).toEqual<DownloadResult>({ success: true })
       expect(mockhistorySave).toHaveBeenCalledOnce()
       expect(mockSolutionProcess).not.toHaveBeenCalled()
       expect(mockCacheGet).toHaveBeenCalledOnce()
