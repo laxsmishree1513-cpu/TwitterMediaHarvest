@@ -5,6 +5,7 @@
  */
 import type { DownloadHistory } from '#domain/entities/downloadHistory'
 import type { DomainEventPublisher } from '#domain/eventPublisher'
+import BrowserDownloadIsFailed from '#domain/events/BrowserDownloadFailed'
 import TweetApiFailed from '#domain/events/TweetApiFailed'
 import TweetParsingFailed from '#domain/events/TweetParsingFailed'
 import { tweetToDownloadHistory } from '#domain/factories/tweetToDownloadHistory'
@@ -64,19 +65,24 @@ export type InfraProvider = {
   solutionProvider: () => FetchTweetSolution
 }
 
+export type DownloadResult = {
+  success: boolean
+  error?: string
+}
+
 export class DownloadTweetMedia implements AsyncUseCase<
   DownloadTweetMediaCommand,
-  boolean
+  DownloadResult
 > {
   constructor(readonly infra: InfraProvider) {}
 
   async process({
     tweetInfo,
     xTransactionIdProvider,
-  }: DownloadTweetMediaCommand): Promise<boolean> {
+  }: DownloadTweetMediaCommand): Promise<DownloadResult> {
     if (__METRICS__) metrics.count('usecase.downloadTweetMedia.invoked', 1)
-    const isSuccessDownloadFromCache = await this.downloadFromCache(tweetInfo)
-    if (isSuccessDownloadFromCache) return this.successDownloadFromCache()
+    const cacheResult = await this.downloadFromCache(tweetInfo)
+    if (cacheResult.success) return this.successDownloadFromCache()
 
     if (__METRICS__) metrics.count('usecase.downloadTweetMedia.cacheMiss', 1)
     const solution = this.infra.solutionProvider()
@@ -111,16 +117,18 @@ export class DownloadTweetMedia implements AsyncUseCase<
       : this.processDownload(tweetInfo, tweetResult.value)
   }
 
-  private async successDownloadFromCache(): Promise<boolean> {
+  private async successDownloadFromCache(): Promise<DownloadResult> {
     if (__METRICS__) metrics.count('usecase.downloadTweetMedia.cacheHit', 1)
-    return true
+    return { success: true }
   }
 
-  private async downloadFromCache(tweetInfo: TweetInfo): Promise<boolean> {
+  private async downloadFromCache(
+    tweetInfo: TweetInfo
+  ): Promise<DownloadResult> {
     const { value: tweet } = await this.infra.tweetCacheRepo.get(
       tweetInfo.tweetId
     )
-    if (!tweet) return false
+    if (!tweet) return { success: false, error: 'Tweet not found in cache' }
 
     if (__DEV__)
       // eslint-disable-next-line no-console
@@ -129,7 +137,10 @@ export class DownloadTweetMedia implements AsyncUseCase<
     return this.processDownload(tweetInfo, tweet)
   }
 
-  private async processDownload(tweetInfo: TweetInfo, tweet: Tweet) {
+  private async processDownload(
+    tweetInfo: TweetInfo,
+    tweet: Tweet
+  ): Promise<DownloadResult> {
     await this.saveDownloadHistory(tweetToDownloadHistory(tweet))
 
     const downloader = await this.buildDownloader(tweetInfo)
@@ -149,7 +160,20 @@ export class DownloadTweetMedia implements AsyncUseCase<
         })
       }
 
-    return downloader.isOk
+    if (!downloader.isOk) {
+      // Extract error reason from downloader events
+      const failedEvent = downloader.events.find(
+        e => e instanceof BrowserDownloadIsFailed
+      )
+      const reason = failedEvent
+        ? typeof failedEvent.reason === 'string'
+          ? failedEvent.reason
+          : failedEvent.reason.message
+        : 'Failed to complete download task.'
+      return { success: false, error: reason }
+    }
+
+    return { success: true }
   }
 
   private async createDownloadCommands(tweet: Tweet) {
@@ -167,28 +191,38 @@ export class DownloadTweetMedia implements AsyncUseCase<
   private async failDownload(
     error: FetchTweetSolutionError,
     tweetInfo: TweetInfo
-  ) {
+  ): Promise<DownloadResult> {
+    let errorMessage: string
+
     if (error instanceof NoValidSolutionToken) {
       const errorCode = ensureErrorHasCode(error?.cause) ?? 401
       await this.infra.eventPublisher.publish(
         new TweetApiFailed(tweetInfo, errorCode)
       )
+      errorMessage =
+        errorCode === 401
+          ? 'Unauthorized: Please check your login session.'
+          : 'Invalid authentication token.'
     } else if (error instanceof TweetIsNotFound) {
       const errorCode = ensureErrorHasCode(error?.cause) ?? 404
       await this.infra.eventPublisher.publish(
         new TweetApiFailed(tweetInfo, errorCode)
       )
+      errorMessage = 'Tweet not found: The tweet might be deleted or private.'
     } else if (error instanceof InsufficientQuota) {
       if (error.isInternalControl === false)
         await this.infra.eventPublisher.publish(
           new TweetApiFailed(tweetInfo, 429)
         )
+      errorMessage = 'Rate limit exceeded: Please wait before trying again.'
     } else if (error instanceof TweetProcessingError) {
       await this.infra.eventPublisher.publish(new TweetParsingFailed(tweetInfo))
+      errorMessage = 'Failed to parse tweet data. Please report this bug.'
     } else {
       // TODO: Handle other errors
       // eslint-disable-next-line no-console
       console.error('An unexpected error occurred', error)
+      errorMessage = `Unexpected error: ${error.message}`
     }
 
     if (__METRICS__)
@@ -196,7 +230,7 @@ export class DownloadTweetMedia implements AsyncUseCase<
         attributes: { error: error.name, tweetId: tweetInfo.tweetId },
       })
 
-    return false
+    return { success: false, error: errorMessage }
   }
 
   /**
